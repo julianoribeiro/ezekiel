@@ -1,0 +1,29 @@
+{
+  "name": "por_equipe_puxada",
+  "description": "Bases multiequipe (vários projetos do mesmo Jira): cada projeto é uma equipe e um agente, dono de todos os estágios de trabalho dos seus itens. A equipe é EXPLÍCITA nos dados (projeto do item). As equipes se acoplam por entregas conjuntas (objetos JointDelivery): uma entrega só termina quando todas as partes terminam. Variante com PUXADA como decisão: cada equipe decide, pela sua política de prioridade, QUAL item do seu Backlog puxa a cada oportunidade de puxada; os instantes de puxada (ritmo da equipe) seguem os observados.",
+  "agents_from": "team",
+  "agents": [
+    {
+      "name": "{team}",
+      "stages": [],
+      "responsibility": "Implementar a sua parte das entregas (equipe {team}) e os itens próprios da equipe.",
+      "local_information": [
+        "itens da equipe em andamento",
+        "WIP e permanência nos próprios estágios",
+        "itens no backlog da equipe e suas prioridades"
+      ],
+      "decisions": [
+        "wip_limit",
+        "priority"
+      ],
+      "resources": [
+        "tempo das pessoas da equipe {team}"
+      ],
+      "evidence": "explícita: projeto {team} do Jira (equipe dona do item)"
+    }
+  ],
+  "environment": {
+    "Backlog": "momentos de puxada e itens fechados direto do backlog ou parados (exógenos); a ORDEM de puxada é decisão da equipe"
+  },
+  "pull_backlog": true
+}

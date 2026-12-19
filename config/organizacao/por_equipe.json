@@ -1,0 +1,27 @@
+{
+  "name": "por_equipe",
+  "description": "Bases multiequipe (vários projetos do mesmo Jira): cada projeto é uma equipe e um agente, dono de todos os estágios de trabalho dos seus itens. A equipe é EXPLÍCITA nos dados (projeto do item). As equipes se acoplam por entregas conjuntas (objetos JointDelivery): uma entrega só termina quando todas as partes terminam.",
+  "agents_from": "team",
+  "agents": [
+    {
+      "name": "{team}",
+      "stages": [],
+      "responsibility": "Implementar a sua parte das entregas (equipe {team}) e os itens próprios da equipe.",
+      "local_information": [
+        "itens da equipe em andamento",
+        "WIP e permanência nos próprios estágios"
+      ],
+      "decisions": [
+        "wip_limit",
+        "priority"
+      ],
+      "resources": [
+        "tempo das pessoas da equipe {team}"
+      ],
+      "evidence": "explícita: projeto {team} do Jira (equipe dona do item)"
+    }
+  ],
+  "environment": {
+    "Backlog": "fila de entrada da equipe: demanda ainda não puxada, sem unidade que a controle"
+  }
+}

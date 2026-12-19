@@ -56,6 +56,29 @@ _ACTIVITY_TO_STAGE: dict[str, str] = {
 
 _EPOCH = pd.Timestamp("1970-01-01", tz="UTC")
 
+# Bases multiequipe (LogProfile.team_attr): cada estágio não terminal é
+# qualificado pela equipe do item — "JAVA · Development". O estágio terminal
+# continua único (conclusão).
+TEAM_SEP = " · "
+
+
+def base_stage(stage: str) -> str:
+    """Estágio sem a equipe ("JAVA · Development" → "Development")."""
+    return str(stage).rsplit(TEAM_SEP, 1)[-1]
+
+
+def team_of(stage: str) -> str | None:
+    s = str(stage)
+    return s.rsplit(TEAM_SEP, 1)[0] if TEAM_SEP in s else None
+
+
+def stage_sort_key(stage: str, order: list[str] | None = None) -> tuple:
+    """Ordem de fluxo: equipe e, dentro dela, a ordem dos estágios (a
+    canônica ou a do perfil, `order`)."""
+    order = order or ALL_STAGES
+    b = base_stage(stage)
+    return (team_of(stage) or "", order.index(b) if b in order else len(order))
+
 
 def to_days(ts: pd.Series) -> np.ndarray:
     return ((ts - _EPOCH) / pd.Timedelta(days=1)).to_numpy(dtype=float)
@@ -93,10 +116,73 @@ class LogProfile:
     completion_statuses: frozenset[str] = frozenset()        # status crus que encerram o caso
     column_overrides: dict[str, str] = field(default_factory=dict)  # status cru → estágio
     split_wait_service: bool = False   # separar fila/trabalho na calibração (se houver evidência)
+    team_attr: str | None = None       # atributo do WorkItem que identifica a equipe (multiequipe)
+    # Estágios próprios da fonte (não terminais, em ordem de fluxo); vazio =
+    # os canônicos (WORK_STAGES). O terminal continua sendo "Deploy".
+    stages: tuple[str, ...] = ()
+    # Colunas de fila da fonte; None = a lista global (WAITING_COLUMNS).
+    waiting_columns: frozenset[str] | None = None
+    # Ponto de compromisso: a primeira entrada em um destes estágios separa
+    # o lead time em upstream (descoberta) e downstream (entrega). Vazio = sem
+    # separação.
+    downstream_stages: tuple[str, ...] = ()
+    # Atrasos puros da fonte (sugestão para CalibrationSettings.unbounded_stages).
+    unbounded_stages: tuple[str, ...] = ()
+
+    @property
+    def all_stages(self) -> list[str]:
+        return list(self.stages) + sorted(TERMINAL_STAGES) if self.stages else ALL_STAGES
+
+    @property
+    def work_stage_list(self) -> list[str]:
+        return list(self.stages) if self.stages else WORK_STAGES
+
+    @property
+    def queue_columns(self) -> frozenset[str]:
+        return WAITING_COLUMNS if self.waiting_columns is None else self.waiting_columns
 
 
 JIRA_PROFILE = LogProfile("jira", completion_statuses=frozenset({"Resolved", "RESOLVED"}))
-PROFILES = {"jira": JIRA_PROFILE}
+JIRA_TEAMS_PROFILE = LogProfile("jira_equipes", completion_statuses=JIRA_PROFILE.completion_statuses,
+                                team_attr="project")
+# Red Hat WildFly (16/12/2026): dois status de QA ausentes do mapa global.
+# Ficam no perfil, e não em COLUMN_TO_STAGE, para não alterar bases já rodadas
+# (o JFrog tem 18 ocorrências desses status).
+JIRA_TEAMS_REDHAT_PROFILE = LogProfile("jira_equipes_redhat", completion_statuses=JIRA_PROFILE.completion_statuses,
+                                       team_attr="project",
+                                       column_overrides={"Ready for QA": "QA Testing", "QA In Progress": "QA Testing"})
+PROFILES = {"jira": JIRA_PROFILE, "jira_equipes": JIRA_TEAMS_PROFILE,
+            "jira_equipes_redhat": JIRA_TEAMS_REDHAT_PROFILE}
+
+# Nome do estágio de entrada no código: o perfil pode chamá-lo de "Entrada",
+# mas os modelos organizacionais e a calibração usam "Backlog".
+_ENTRY_ALIASES = {"Entrada": "Backlog"}
+
+
+def profile_from_json(path, name: str | None = None) -> LogProfile:
+    """Perfil de uma fonte descrito em JSON (ex.: perfil ADO com upstream):
+    stages.upstream/downstream/terminal, column_overrides,
+    completion_statuses, waiting_columns, unbounded_stages. O mapa do
+    perfil substitui o global para as colunas que ele lista; colunas fora do
+    perfil caem no mapa global (COLUMN_TO_STAGE)."""
+    import json
+    from pathlib import Path
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    alias = lambda x: _ENTRY_ALIASES.get(x, x)  # noqa: E731
+    term = [alias(x) for x in d["stages"].get("terminal", ["Deploy"])]
+    if set(term) != set(TERMINAL_STAGES):
+        raise ValueError(f"perfil {path}: estágio terminal {term} diferente de {sorted(TERMINAL_STAGES)}")
+    up = [alias(x) for x in d["stages"]["upstream"]]
+    down = [alias(x) for x in d["stages"]["downstream"]]
+    return LogProfile(
+        name or d.get("name", Path(path).stem),
+        completion_statuses=frozenset(d.get("completion_statuses", ())),
+        column_overrides={k: alias(v) for k, v in d.get("column_overrides", {}).items()},
+        stages=tuple(up + down),
+        waiting_columns=frozenset(d["waiting_columns"]) if "waiting_columns" in d else None,
+        downstream_stages=tuple(down),
+        unbounded_stages=tuple(alias(x) for x in d.get("unbounded_stages", ())),
+    )
 
 
 @dataclass
@@ -214,10 +300,13 @@ class EventLog:
             stage = stage.where(~done, terminal_stage)
         df = pd.DataFrame({"item": tr["item"], "stage": stage, "column": col,
                            "t": to_days(pd.to_datetime(tr["time"], utc=True))})
-        df = df[df["stage"].isin(ALL_STAGES)].dropna(subset=["t"])
+        df = df[df["stage"].isin(profile.all_stages)].dropna(subset=["t"])
+        if profile.team_attr:
+            team = df["item"].map(ocel.item_attribute(profile.team_attr)).fillna("?").astype(str)
+            df["stage"] = df["stage"].where(df["stage"].isin(TERMINAL_STAGES), team + TEAM_SEP + df["stage"])
         if df.empty:
             raise ValueError("OCEL sem transições de itens de trabalho mapeadas para estágios.")
-        log = cls.from_transitions(df)
+        log = cls.from_transitions(df, profile.queue_columns)
         log.profile = profile
         log.ocel = ocel
         types = ocel.item_attribute("workItemType")
@@ -225,9 +314,10 @@ class EventLog:
         return log
 
     @classmethod
-    def from_transitions(cls, df: pd.DataFrame) -> "EventLog":
+    def from_transitions(cls, df: pd.DataFrame, waiting_columns: frozenset[str] | None = None) -> "EventLog":
         """Constrói o log a partir de transições (colunas item, stage, t em
-        dias e, opcionalmente, column = coluna/status crus)."""
+        dias e, opcionalmente, column = coluna/status crus). `waiting_columns`:
+        colunas de fila (padrão: WAITING_COLUMNS)."""
         df = df.sort_values(["item", "t"], kind="mergesort").reset_index(drop=True)
         if "column" not in df:
             df["column"] = None
@@ -236,7 +326,7 @@ class EventLog:
         stage = df["stage"].to_numpy()
         t = df["t"].to_numpy(dtype=float)
         col = df["column"].fillna("").astype(str)
-        is_queue = col.isin(WAITING_COLUMNS)
+        is_queue = col.isin(WAITING_COLUMNS if waiting_columns is None else waiting_columns)
         phase = np.where(is_queue.to_numpy(), "queue", "work")
 
         # Segmento = intervalo entre uma transição e a seguinte do mesmo item.
@@ -311,6 +401,21 @@ class EventLog:
     # Consultas por janela
     # ------------------------------------------------------------------ #
 
+    @property
+    def work_stages(self) -> list[str]:
+        """Estágios não terminais em ordem de fluxo: os canônicos
+        (WORK_STAGES) ou, em bases multiequipe, os qualificados pela equipe."""
+        if "_work_stages" not in self.__dict__:
+            present = set(self.visits["stage"].unique())
+            order = self.profile.all_stages
+            if any(TEAM_SEP in str(x) for x in present):
+                ws = sorted((x for x in present if base_stage(x) in self.profile.work_stage_list),
+                            key=lambda x: stage_sort_key(x, order))
+            else:
+                ws = list(self.profile.work_stage_list)
+            self.__dict__["_work_stages"] = ws
+        return self.__dict__["_work_stages"]
+
     def completed_in(self, a: float, b: float) -> pd.DataFrame:
         c = self.cases
         return c[(c["end"] >= a) & (c["end"] < b)]
@@ -330,7 +435,7 @@ class EventLog:
         overlap = np.minimum(exit_, b) - np.maximum(v["enter"].to_numpy(), a)
         overlap = np.clip(overlap, 0.0, None)
         s = pd.Series(overlap, index=v["stage"].to_numpy()).groupby(level=0).sum() / (b - a)
-        return {st: float(s.get(st, 0.0)) for st in WORK_STAGES}
+        return {st: float(s.get(st, 0.0)) for st in self.work_stages}
 
     def concurrency_samples(
         self, stage: str, a: float, b: float, step: float = 0.25, max_age: float = np.inf
@@ -403,7 +508,8 @@ class EventLog:
         soj = (soj["exit"] - soj["enter"]).groupby(soj["stage"]).mean()
         wip = self.time_avg_wip(a, b)
         ended = self.visits_ending_in(a, b)
-        order = {s: i for i, s in enumerate(ALL_STAGES)}
+        order = {s: i for i, s in enumerate(sorted(set(ended["stage"]) | set(ended["next"].dropna()) - {DONE},
+                                                   key=lambda x: stage_sort_key(x, self.profile.all_stages)))}
         trans: dict[str, dict[str, int]] = {}
         for (s, n), k in ended.groupby(["stage", "next"]).size().items():
             trans.setdefault(s, {})[n] = int(k)
@@ -423,6 +529,27 @@ class EventLog:
             "wip_total": float(sum(wip.values())),
             "sojourn_mean": {k: float(v) for k, v in soj.items()},
         }
+
+    def commitment_split(self) -> pd.DataFrame:
+        """Lead time de cada caso separado no ponto de compromisso (primeira
+        entrada em um estágio de `profile.downstream_stages`): upstream =
+        início → compromisso; downstream = compromisso → conclusão (NaN se
+        aberto). Caso concluído sem passar por estágio downstream (não chegou
+        ao compromisso): commit, upstream e downstream NaN, só o total — fica
+        fora das distribuições de upstream e downstream. Sem estágios
+        downstream no perfil, retorna vazio."""
+        down = set(self.profile.downstream_stages)
+        c = self.cases.set_index("case")
+        if not down:
+            return pd.DataFrame(columns=["commit", "upstream", "downstream", "total"])
+        v = self.visits
+        commit = v[v["stage"].map(base_stage).isin(down)].groupby("case")["enter"].min()
+        out = pd.DataFrame({"start": c["start"], "end": c["end"]})
+        out["commit"] = commit.reindex(out.index)
+        out["upstream"] = out["commit"] - out["start"]
+        out["downstream"] = out["end"] - out["commit"]
+        out["total"] = out["end"] - out["start"]
+        return out[["commit", "upstream", "downstream", "total"]]
 
     def case_classes(self, classes: list[str] | None = None) -> pd.Series:
         """Classe de serviço de cada caso (tipo do item); fora de `classes`, "Outros"."""

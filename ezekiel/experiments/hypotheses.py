@@ -57,13 +57,14 @@ import numpy as np
 
 from ezekiel.data.eventlog import EventLog
 from ezekiel.dcop.adopt import solve_adopt
-from ezekiel.dcop.centralized import solve_centralized
+from ezekiel.dcop.centralized import TooLarge, solve_centralized
 from ezekiel.dcop.costs import CostSettings, estimate_costs
 from ezekiel.dcop.dependencies import DependencySettings, candidate_dependencies
 from ezekiel.dcop.organization import Organization
 from ezekiel.evaluation import stats as st
 from ezekiel.evaluation.validation import ValidationCriteria, validate_window
 from ezekiel.experiments.monitoring import MonitoringSettings, run_monitoring
+from ezekiel.experiments import queue_baseline as qbase
 from ezekiel.ocel.loader import COLUMN_TO_STAGE
 from ezekiel.ocel.ocel2 import synchronization_indicators
 from ezekiel.mining.discovery import discover
@@ -91,6 +92,11 @@ class ExperimentSettings:
     precision_rel: float = 0.025
     reps_max: int = 100
     eval_seed_base: int = 10_000
+    # Teto de entradas por tabela UTIL do C3 (DPOP). Acima dele o C3 é
+    # declarado inviável (memória exponencial no separador: 14 equipes do
+    # MongoDB chegaram a ~30 GB por rodada, 19/12/2026) e H4 usa a faixa do
+    # ótimo dada pelos limites da raiz do ADOPT. None = sem teto.
+    c3_max_table_entries: float | None = 1e7
     # Modelo organizacional: nome em config/organizacao/ ou caminho para JSON.
     # No Jira as equipes não são observáveis — "por_papel" é premissa
     # declarada; "por_estagio" serve para comparar granularidades.
@@ -100,12 +106,20 @@ class ExperimentSettings:
     # ATENÇÃO: margens provisórias — fixar a priori com o orientador.
     h2_throughput_ni_margin: float = 0.05       # não inferioridade da vazão (5%)
     practical_delta_p80: float = 0.05           # relevância prática do P80 (5%)
+    # Desfecho primário de H2/H3 (e do estudo-piloto): "lt_p80" = P80 do lead
+    # time dos itens CONCLUÍDOS no horizonte (pune políticas que concluem
+    # itens antigos — viés de censura); "lt_p80_km" = P80 por Kaplan–Meier
+    # com os itens em aberto no fim censurados e os iniciais truncados à
+    # esquerda. Os resultados guardam o nome "primary_p80" em ambos os casos.
+    primary_metric: str = "lt_p80"
     calibration: CalibrationSettings = field(default_factory=CalibrationSettings)
     constraint: ConstraintSettings = field(default_factory=ConstraintSettings)
     costs: CostSettings = field(default_factory=CostSettings)
     dependencies: DependencySettings = field(default_factory=DependencySettings)
     validation: ValidationCriteria = field(default_factory=ValidationCriteria)
     monitoring: MonitoringSettings = field(default_factory=MonitoringSettings)
+    # Linha de base de filas (CONWIP/DBR) como controle adicional de C2 em H2.
+    queue_baseline: qbase.QueueBaselineSettings = field(default_factory=qbase.QueueBaselineSettings)
     # Calendário de trabalho: "calendar" (dias corridos, padrão — projetos
     # públicos com contribuidores globais) ou "business" (dias úteis, sem
     # fins de semana). Em "business", todas as durações destas configurações
@@ -236,6 +250,7 @@ def _perturbed(vm, s: ExperimentSettings):
     m = copy.copy(vm)
     m.stages = [copy.copy(x) for x in vm.stages]
     m.arrival_rate = vm.arrival_rate * s.demand_scale
+    m.joint_rate = vm.joint_rate * s.demand_scale
     for x in m.stages:
         x.service_scale *= s.service_factor
     return m
@@ -258,24 +273,44 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
     # Grafo de restrições por evidências + teste de interação (dcop/dependencies.py)
     deps = candidate_dependencies(log, org, ctx["cal_start"], ctx["split"], s.dependencies)
     t0 = time.perf_counter()
+    logger.warning("fase: estimação de custos")
     cm = estimate_costs(org, a_star, sim, s.costs, deps, s.dependencies.interaction_tau)
     cost_time = time.perf_counter() - t0
 
     inst_full = cm.instance(s.costs)
     inst_abl = cm.instance(s.costs, alpha=0.0, beta=0.0)
     c1 = cm.local_choice()
+    c1g = cm.local_global_choice(inst_full)
+    logger.warning("fase: ADOPT (C2)")
     ad_full = solve_adopt(inst_full, root=a_star)
+    logger.warning("fase: ADOPT sem ToC")
     ad_abl = solve_adopt(inst_abl, root=a_star)
-    c3 = solve_centralized(inst_full, root=a_star)
+    logger.warning("fase: ótimo centralizado (C3)")
+    try:
+        c3 = solve_centralized(inst_full, root=a_star, max_table_entries=s.c3_max_table_entries)
+        c3_skip = None
+    except TooLarge as exc:
+        c3, c3_skip = None, str(exc)
+        logger.warning(f"C3 inviável (teto de {s.c3_max_table_entries:.3g} entradas): {exc}")
 
     base = {a: org.baseline_value(a) for a in org.agents}
     configs = {"C0": base, "C1": c1, "C2": ad_full.assignment,
-               "C2_sem_ToC": ad_abl.assignment, "C3": c3.assignment}
+               "C2_sem_ToC": ad_abl.assignment, "C1_global": c1g}
+    if c3 is not None:
+        configs["C3"] = c3.assignment
+    qb = None
+    if s.queue_baseline.enabled:
+        qb = qbase.choose(org, a_star, sim, s.costs, cm.baseline, tuple(cm.gamma or s.costs.gamma), s.queue_baseline)
+        configs["C_fila"] = base          # decisões dos agentes na política vigente + controle de liberação
     names = list(configs)
     models = [vm.with_assignment(org.expand(configs[n])) for n in names]
+    if qb is not None:
+        models[names.index("C_fila")] = qbase.apply(models[names.index("C_fila")], qb["chosen"])
+    pm = s.primary_metric
     if s.pilot_reps:
+        logger.warning("fase: avaliação das configurações (piloto)")
         pilot = sim.run_many(models, [s.eval_seed_base + r for r in range(s.pilot_reps)])
-        pp = {n: [r.metrics()["lt_p80"] for r in res] for n, res in zip(names, pilot)}
+        pp = {n: [r.metrics()[pm] for r in res] for n, res in zip(names, pilot)}
         plan = {}
         for ref, treat in (("C1", "C2"), ("C2_sem_ToC", "C2")):
             d = np.asarray(pp[treat]) - np.asarray(pp[ref])
@@ -297,7 +332,7 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
     per_cls = {n: _per_class(r) for n, r in zip(names, sims)}
 
     # ── H2: C2 vs C1 ────────────────────────────────────────────────────
-    h2_p80 = st.paired_compare(per["C1"]["lt_p80"], per["C2"]["lt_p80"], "lower", s.alpha, s.practical_delta_p80)
+    h2_p80 = st.paired_compare(per["C1"][pm], per["C2"][pm], "lower", s.alpha, s.practical_delta_p80)
     h2_th = st.non_inferiority(per["C1"]["th_week"], per["C2"]["th_week"], s.h2_throughput_ni_margin, "higher", s.alpha)
     same_12 = configs["C1"] == configs["C2"]
     h2 = {
@@ -305,13 +340,120 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
         "primary_p80": h2_p80, "throughput_non_inferiority": h2_th,
         "identical_configurations": same_12,
         "validated_unadjusted": bool(h2_p80["p_value"] < s.alpha and h2_th["non_inferior"]),
-        "c2_vs_c0_p80": st.paired_compare(per["C0"]["lt_p80"], per["C2"]["lt_p80"], "lower", s.alpha, s.practical_delta_p80),
-        "c1_vs_c0_p80": st.paired_compare(per["C0"]["lt_p80"], per["C1"]["lt_p80"], "lower", s.alpha, s.practical_delta_p80),
+        "c2_vs_c0_p80": st.paired_compare(per["C0"][pm], per["C2"][pm], "lower", s.alpha, s.practical_delta_p80),
+        "c1_vs_c0_p80": st.paired_compare(per["C0"][pm], per["C1"][pm], "lower", s.alpha, s.practical_delta_p80),
+        "primary_metric": pm,
     }
+    # C1 alternativa: cada agente otimiza a função global sozinho (sem mensagens)
+    h2["c1_global"] = {
+        "definition": "melhor resposta de cada agente à política vigente, na mesma função de custo do DCOP",
+        "assignment_identical_to_c2": configs["C1_global"] == configs["C2"],
+        "assignment_identical_to_c0": configs["C1_global"] == configs["C0"],
+        "cost_c1_global": inst_full.cost(configs["C1_global"]), "cost_c2": inst_full.cost(configs["C2"]),
+        "cost_c0": inst_full.cost(configs["C0"]),
+        "c2_vs_c1_global_p80": st.paired_compare(per["C1_global"][pm], per["C2"][pm], "lower", s.alpha,
+                                                 s.practical_delta_p80),
+        "c2_vs_c1_global_throughput_ni": st.non_inferiority(per["C1_global"]["th_week"], per["C2"]["th_week"],
+                                                            s.h2_throughput_ni_margin, "higher", s.alpha),
+        "c1_global_vs_c0_p80": st.paired_compare(per["C0"][pm], per["C1_global"][pm], "lower", s.alpha,
+                                                 s.practical_delta_p80),
+    }
+    h2["c1_global"]["validated_unadjusted"] = bool(
+        h2["c1_global"]["c2_vs_c1_global_p80"]["p_value"] < s.alpha
+        and h2["c1_global"]["c2_vs_c1_global_throughput_ni"]["non_inferior"])
+    if pm != "lt_p80":
+        # P80 ingênuo (só concluídos), para comparação com o desfecho anterior
+        h2["naive_p80"] = {
+            "c2_vs_c1": st.paired_compare(per["C1"]["lt_p80"], per["C2"]["lt_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c2_vs_c0": st.paired_compare(per["C0"]["lt_p80"], per["C2"]["lt_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c1_vs_c0": st.paired_compare(per["C0"]["lt_p80"], per["C1"]["lt_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+        }
+    if vm.joint_templates and any(x > 0 for x in per["C0"].get("joint_started", [])):
+        # Entregas conjuntas entre equipes (bases multiequipe): P80 do prazo da
+        # entrega (início da primeira parte → conclusão da última).
+        h2["joint_delivery_p80"] = {
+            "c2_vs_c1": st.paired_compare(per["C1"]["joint_p80"], per["C2"]["joint_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c2_vs_c0": st.paired_compare(per["C0"]["joint_p80"], per["C2"]["joint_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c1_vs_c0": st.paired_compare(per["C0"]["joint_p80"], per["C1"]["joint_p80"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "cost_weight": s.costs.joint_weight, "cost_metric": s.costs.joint_metric,
+            "completions_c2_vs_c1_global": st.paired_compare(per["C1_global"]["joint_completions"],
+                                                             per["C2"]["joint_completions"], "higher", s.alpha),
+            "completions_c1_vs_c0": st.paired_compare(per["C0"]["joint_completions"], per["C1"]["joint_completions"],
+                                                      "higher", s.alpha),
+            # contagem de entregas concluídas no horizonte (não sofre censura; maior é melhor)
+            "completions_c2_vs_c1": st.paired_compare(per["C1"]["joint_completions"], per["C2"]["joint_completions"],
+                                                      "higher", s.alpha),
+            "completions_c2_vs_c0": st.paired_compare(per["C0"]["joint_completions"], per["C2"]["joint_completions"],
+                                                      "higher", s.alpha),
+        }
+
+    if "lt_up_p80" in per["C0"]:
+        # Perfis com upstream (ex.: ADO): o desfecho primário continua sobre o
+        # lead time total; upstream (início → compromisso) e downstream
+        # (compromisso → conclusão) são reportados à parte (secundários).
+        import numpy as _np
+        split = {"definition": "compromisso = primeira entrada em estágio downstream "
+                               f"{list(vm.downstream_stages)}; só casos concluídos que passaram pelo compromisso"}
+        for part in ("up", "down"):
+            for q in ("p50", "p80"):
+                k = f"lt_{part}_{q}"
+                split[k] = {"mean_by_config": {n: float(_np.nanmean(v[k])) for n, v in per.items() if k in v}}
+                if q == "p80":
+                    split[k]["c2_vs_c0"] = st.paired_compare(per["C0"][k], per["C2"][k], "lower", s.alpha,
+                                                             s.practical_delta_p80)
+                    split[k]["c2_vs_c1"] = st.paired_compare(per["C1"][k], per["C2"][k], "lower", s.alpha,
+                                                             s.practical_delta_p80)
+                    if "C_fila" in per:
+                        split[k]["c2_vs_fila"] = st.paired_compare(per["C_fila"][k], per["C2"][k], "lower",
+                                                                   s.alpha, s.practical_delta_p80)
+        obs = log.commitment_split()
+        obs = obs[obs["downstream"].notna()]
+        split["observed_full_log"] = {
+            "cases": int(len(obs)),
+            **{f"{part}_{q}": float(obs[part].quantile(x)) for part in ("upstream", "downstream")
+               for q, x in (("p50", 0.5), ("p80", 0.8))}}
+        h2["commitment_split"] = split
+
+    if vm.cod_probs:
+        # Banca de qualificação: custo de atraso (Σ w·tempo ativo / H; menor é melhor).
+        h2["cost_of_delay"] = {
+            "c2_vs_c1": st.paired_compare(per["C1"]["cod_rate"], per["C2"]["cod_rate"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c2_vs_c0": st.paired_compare(per["C0"]["cod_rate"], per["C2"]["cod_rate"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "c1_vs_c0": st.paired_compare(per["C0"]["cod_rate"], per["C1"]["cod_rate"], "lower", s.alpha,
+                                          s.practical_delta_p80),
+            "cost_weight": s.costs.cod_weight,
+        }
+        if "C_fila" in per:
+            h2["cost_of_delay"]["c2_vs_fila"] = st.paired_compare(per["C_fila"]["cod_rate"], per["C2"]["cod_rate"],
+                                                                  "lower", s.alpha, s.practical_delta_p80)
+    if qb is not None:
+        # Banca de qualificação: C2 contra a linha de base de filas.
+        h2["vs_queue_baseline"] = {
+            "baseline": {k: qb["chosen"][k] for k in ("kind", "level_factor", "policy", "limits")},
+            "c2_vs_fila_p80": st.paired_compare(per["C_fila"][pm], per["C2"][pm], "lower", s.alpha,
+                                                s.practical_delta_p80),
+            "c2_vs_fila_throughput_ni": st.non_inferiority(per["C_fila"]["th_week"], per["C2"]["th_week"],
+                                                           s.h2_throughput_ni_margin, "higher", s.alpha),
+            "fila_vs_c0_p80": st.paired_compare(per["C0"][pm], per["C_fila"][pm], "lower", s.alpha,
+                                                s.practical_delta_p80),
+            "fila_vs_c1_p80": st.paired_compare(per["C1"][pm], per["C_fila"][pm], "lower", s.alpha,
+                                                s.practical_delta_p80),
+        }
+        if "joint_delivery_p80" in h2:
+            h2["vs_queue_baseline"]["c2_vs_fila_joint_p80"] = st.paired_compare(
+                per["C_fila"]["joint_p80"], per["C2"]["joint_p80"], "lower", s.alpha, s.practical_delta_p80)
 
     # ── H3: C2 vs C2 sem termos ToC ────────────────────────────────────
     same_abl = configs["C2"] == configs["C2_sem_ToC"]
-    h3_p80 = st.paired_compare(per["C2_sem_ToC"]["lt_p80"], per["C2"]["lt_p80"], "lower", s.alpha, s.practical_delta_p80)
+    h3_p80 = st.paired_compare(per["C2_sem_ToC"][pm], per["C2"][pm], "lower", s.alpha, s.practical_delta_p80)
     secondary = {}
     for metric, better in (("wt_mean", "lower"), ("wip_total", "lower"), ("fe", "higher")):
         worse = "higher" if better == "lower" else "lower"
@@ -327,8 +469,17 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
     }
 
     # ── H4 (empírica): ADOPT vs C3 ─────────────────────────────────────
-    gap = (ad_full.cost - c3.cost) / abs(c3.cost) if c3.cost else 0.0
-    h4 = {"adopt": ad_full.summary(), "centralized": c3.summary(),
+    if c3 is not None:
+        gap = (ad_full.cost - c3.cost) / abs(c3.cost) if c3.cost else 0.0
+        central = c3.summary()
+    else:
+        # Sem C3: o ótimo está em [LB da raiz do ADOPT, custo de C2]; o gap
+        # informado é o limite superior (C2 − LB) / |LB|.
+        lb = ad_full.root_lb
+        gap = (ad_full.cost - lb) / abs(lb) if lb else float("nan")
+        central = {"status": "inviável", "reason": c3_skip, "max_table_entries": s.c3_max_table_entries,
+                   "optimum_bounds_from_adopt": [lb, ad_full.cost], "gap_is_upper_bound": True}
+    h4 = {"adopt": ad_full.summary(), "centralized": central,
           "optimality_gap": gap, "cost_estimation_time_s": cost_time,
           "cost_estimation_simulations": cm.sims_run,
           "adopt_ablation": ad_abl.summary()}
@@ -336,6 +487,7 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
     monitoring = None
     if s.monitoring.enabled:
         try:
+            logger.warning("fase: monitoramento e reotimização")
             monitoring = run_monitoring(log, organization, ctx["split"], ctx["val_end"],
                                         {"org": org, "a_star": a_star, "assignment": ad_full.assignment}, s, sim)
         except Exception as exc:  # noqa: BLE001 — o monitoramento não invalida H2–H4
@@ -355,7 +507,7 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
         "constraint": cons,
         "edges": [list(e) for e in cm.edges],
         "domains": {a: [list(v) for v in d] for a, d in cm.domains.items()},
-        "cost_baseline": {k: v for k, v in cm.baseline.items() if k in ("wt_mean", "lt_p80", "th_week")},
+        "cost_baseline": {k: v for k, v in cm.baseline.items() if k in ("wt_mean", "lt_p80", "lt_p80_km", "th_week", "joint_p80", "cod_rate")},
         "configurations": {n: _fmt_config(org, c) for n, c in configs.items()},
         "metrics": {n: {k: st.describe(v) for k, v in per[n].items()} for n in names},
         # Classes de serviço: descritivo (não entra nas famílias de H2/H3).
@@ -368,6 +520,7 @@ def run_experiments(log: EventLog, ctx: dict, s: ExperimentSettings, sim: Simula
         "per_replica": per,
         "H2": h2, "H3": h3, "H4_empirical": h4,
         "replications": replication,
+        "queue_baseline": qb and {k: v for k, v in qb.items() if k != "chosen"},
         "settings": {"costs": asdict(s.costs), "reps": R,
                      "gamma_effective": list(cm.gamma or s.costs.gamma),
                      "constraint_weights_effective": cons["weights"]},
@@ -391,6 +544,7 @@ def run_dataset(log: EventLog, label: str, s: ExperimentSettings, sim: Simulator
             "characterization": log.ocel.characterize(),
             "synchronization": synchronization_indicators(log.ocel, done),
         }
+    logger.warning("fase: H1 (calibração e validação)")
     folds, ctx = run_h1(log, s, sim)
     statuses = [f.get("status") for f in folds]
     approved = sum(x == "aprovada" for x in statuses)

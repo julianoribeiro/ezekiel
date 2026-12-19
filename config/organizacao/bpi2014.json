@@ -1,0 +1,9 @@
+{
+  "name": "bpi2014",
+  "description": "Incidentes do Rabobank (BPI Challenge 2014). Os estágios do protótipo são usados como posições do fluxo: Development = primeira equipe designada; Code Review = equipes seguintes, depois de transferência. A equipe (Assignment Group) é observada no log; agrupar as 242 equipes em duas posições é PREMISSA.",
+  "agents": [
+    {"name": "Primeira equipe", "stages": ["Development"], "responsibility": "Tratar o incidente na primeira designação.", "local_information": ["incidentes designados", "WIP e permanência"], "evidence": "atividade Assignment e campo Assignment Group"},
+    {"name": "Equipes seguintes", "stages": ["Code Review"], "responsibility": "Tratar incidentes transferidos.", "local_information": ["incidentes transferidos", "WIP e permanência"], "evidence": "troca de Assignment Group no log"}
+  ],
+  "environment": {"Backlog": "incidente aberto e ainda não designado"}
+}

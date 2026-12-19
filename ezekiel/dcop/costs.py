@@ -75,6 +75,42 @@ class CostSettings:
     seed_base: int = 500_000          # sementes da estimação ≠ sementes de avaliação
     edge_min_flow_share: float = 0.05
     gamma_mode: str = "fixed"         # "fixed" | "calibration"
+    # γ4: peso do P80 das ENTREGAS CONJUNTAS (bases multiequipe com
+    # calibration.joint_deliveries); 0 = função de custo original.
+    joint_weight: float = 0.0
+    # γ5: peso do CUSTO DE ATRASO (banca de qualificação): Σ w_i·(tempo ativo
+    # no horizonte)/H, w_i da prioridade do item (calibration.cost_of_delay);
+    # 0 = função de custo original.
+    cod_weight: float = 0.0
+    # Métrica do termo γ2: "lt_p80" (P80 dos concluídos no horizonte) ou
+    # "lt_p80_km" (P80 por Kaplan–Meier com os casos em aberto censurados —
+    # robusto ao viés de censura; banca de qualificação).
+    p80_key: str = "lt_p80"
+    # Métrica do termo γ4: "joint_p80" (P80 do prazo das entregas conjuntas
+    # concluídas; muitas vezes não estimável) ou "joint_completions" (número de
+    # entregas concluídas no horizonte; não sofre censura; entra com sinal −,
+    # como a vazão).
+    joint_metric: str = "joint_p80"
+
+
+def cost_value(m: dict, b: dict, gamma: tuple, joint_weight: float = 0.0, cod_weight: float = 0.0,
+               p80_key: str = "lt_p80", joint_metric: str = "joint_p80") -> float:
+    """f = γ1·WT/WT0 + γ2·P80/P80_0 − γ3·TH/TH0 [+ γ4·P80conj/P80conj_0] [+ γ5·CoD/CoD0]."""
+    g1, g2, g3 = gamma
+    v = (g1 * m["wt_mean"] / max(b["wt_mean"], 1e-9) + g2 * m[p80_key] / max(b[p80_key], 1e-9)
+         - g3 * m["th_week"] / max(b["th_week"], 1e-9))
+    if joint_metric == "joint_completions":
+        jb, jm = b.get("joint_completions", float("nan")), m.get("joint_completions", float("nan"))
+        if joint_weight > 0 and np.isfinite(jb) and jb > 0:
+            v -= joint_weight * (jm / jb if np.isfinite(jm) else 0.0)
+    else:
+        jb, jm = b.get("joint_p80", float("nan")), m.get("joint_p80", float("nan"))
+        if joint_weight > 0 and np.isfinite(jb) and jb > 0:
+            v += joint_weight * (jm / jb if np.isfinite(jm) else 2.0)   # sem entrega concluída: penaliza
+    cb, cm_ = b.get("cod_rate", float("nan")), m.get("cod_rate", float("nan"))
+    if cod_weight > 0 and np.isfinite(cb) and cb > 0 and np.isfinite(cm_):
+        v += cod_weight * cm_ / cb
+    return v
 
 
 @dataclass
@@ -103,14 +139,12 @@ class CostModel:
     def instance(self, s: CostSettings, alpha: float | None = None, beta: float | None = None) -> DCOPInstance:
         alpha = s.alpha if alpha is None else alpha
         beta = s.beta if beta is None else beta
-        g1, g2, g3 = self.gamma or s.gamma
+        gam = self.gamma or s.gamma
         b = self.baseline
         org = self.org
 
         def f(m: dict) -> float:
-            return (g1 * m["wt_mean"] / max(b["wt_mean"], 1e-9)
-                    + g2 * m["lt_p80"] / max(b["lt_p80"], 1e-9)
-                    - g3 * m["th_week"] / max(b["th_week"], 1e-9))
+            return cost_value(m, b, gam, s.joint_weight, s.cod_weight, s.p80_key, s.joint_metric)
 
         binary = {e: {k: f(m) for k, m in table.items()} for e, table in self.pair_metrics.items()
                   if e in set(self.edges)}
@@ -142,6 +176,17 @@ class CostModel:
                     unary[self.constraint][v] += beta * org.agent_idle(m, self.constraint)
         return DCOPInstance(self.agents, self.domains, unary, binary)
 
+    def local_global_choice(self, inst: DCOPInstance) -> dict[str, Value]:
+        """C1 alternativa (orientação, 14/12/2026): cada agente escolhe sozinho o
+        valor que minimiza a MESMA função de custo global do DCOP, supondo os
+        demais na política vigente (melhor resposta a C0, sem troca de
+        mensagens; empate → valor vigente). Isola o valor da coordenação."""
+        base = {a: self.org.baseline_value(a) for a in self.agents}
+        out = {}
+        for a in self.agents:
+            out[a] = min(self.domains[a], key=lambda v: (round(inst.cost({**base, a: v}), 9), v != base[a]))
+        return out
+
     def local_choice(self) -> dict[str, Value]:
         """C1: argmin da permanência nos próprios estágios (empate → valor vigente)."""
         out = {}
@@ -154,7 +199,13 @@ class CostModel:
 
 def _summ(results) -> dict:
     ms = [r.metrics() for r in results]
-    out = {k: float(np.nanmean([m[k] for m in ms])) for k in ("wt_mean", "lt_p80", "th_week")}
+    out = {k: float(np.nanmean([m[k] for m in ms])) for k in ("wt_mean", "lt_p80", "th_week", "lt_p80_km")}
+    jv = [m["joint_p80"] for m in ms if np.isfinite(m.get("joint_p80", np.nan))]
+    out["joint_p80"] = float(np.mean(jv)) if jv else float("nan")
+    jc = [m["joint_completions"] for m in ms if "joint_completions" in m]
+    out["joint_completions"] = float(np.mean(jc)) if jc else float("nan")
+    cv = [m["cod_rate"] for m in ms if np.isfinite(m.get("cod_rate", np.nan))]
+    out["cod_rate"] = float(np.mean(cv)) if cv else float("nan")
     out["se_lt_p80"] = float(np.nanstd([m["lt_p80"] for m in ms], ddof=1) / np.sqrt(len(ms))) if len(ms) > 1 else 0.0
     stages = results[0].wip_avg
     out["wip"] = {k: float(np.mean([r.wip_avg[k] for r in results])) for k in stages}
@@ -176,6 +227,8 @@ MECHANISM = {
                              "mesma capacidade humana",
     "correlação de filas": "variações de WIP se propagam entre os agentes (propagação de atraso)",
     "domínio": "interface declarada no modelo organizacional",
+    "entrega conjunta": "a entrega só termina quando as partes das duas equipes terminam: a prioridade "
+                        "e o WIP de uma equipe alteram o prazo da entrega que depende da outra",
 }
 # Mecanismos que o simulador sempre representa (os demais podem justificar a
 # candidatura, mas o teste de interação só os observa quando a calibração
@@ -249,12 +302,11 @@ def estimate_costs(org: BoundOrganization, constraint: str, sim: Simulator, s: C
     if dependencies is not None:
         # Etapa 2 (mecanismo): as decisões do par participam da MESMA função
         # de custo? Mede-se a interação na função de custo simulada.
-        g1, g2, g3 = cm.gamma or s.gamma
+        gam = cm.gamma or s.gamma
         b = cm.baseline
 
         def f(m: dict) -> float:
-            return (g1 * m["wt_mean"] / max(b["wt_mean"], 1e-9) + g2 * m["lt_p80"] / max(b["lt_p80"], 1e-9)
-                    - g3 * m["th_week"] / max(b["th_week"], 1e-9))
+            return cost_value(m, b, gam, s.joint_weight, s.cod_weight, s.p80_key, s.joint_metric)
 
         for r in deps:
             a_, b_ = r["agents"]
@@ -266,6 +318,8 @@ def estimate_costs(org: BoundOrganization, constraint: str, sim: Simulator, s: C
             simulated = set(SIMULATED)
             if model.sync:
                 simulated.add("sincronização")
+            if model.joint_templates and s.joint_weight > 0:
+                simulated.add("entrega conjunta")
             if any(st_.pool for st_ in model.stages):
                 simulated.add("recurso compartilhado")
             table = {k: f(m) for k, m in cm.pair_metrics[(a_, b_)].items()}

@@ -1,0 +1,9 @@
+{
+  "name": "helpdesk",
+  "description": "Helpdesk de empresa italiana de software (4TU, Polato). Os estágios do protótipo são usados como posições do fluxo: Development = atendimento; Code Review = escalonamento ao produto (upgrade ou anomalia de software). Decomposição por atividade: PREMISSA.",
+  "agents": [
+    {"name": "Atendimento", "stages": ["Development"], "responsibility": "Assumir e resolver os chamados.", "local_information": ["chamados em atendimento", "WIP e permanência"], "evidence": "premissa: atividade 'Take in charge ticket'"},
+    {"name": "Produto", "stages": ["Code Review"], "responsibility": "Tratar upgrades e anomalias de software.", "local_information": ["chamados escalonados", "WIP e permanência"], "evidence": "premissa: atividades 'Require upgrade' e 'Create SW anomaly'"}
+  ],
+  "environment": {"Backlog": "triagem: chamado registrado e ainda não assumido"}
+}

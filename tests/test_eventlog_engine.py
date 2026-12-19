@@ -223,3 +223,88 @@ def test_initial_case_keeps_wait_accrued_before_horizon():
                  initial_cases=[("Development", 6.0, 2.0, 0.0, False, None, 4.0)], horizon=10.0)
     r = run_replica(m, seed=1)
     assert np.allclose(r.lead_times, [7.0]) and np.allclose(r.waits, [4.0])
+
+
+def _aged(cap: float, stage_age: float = 0.0, wip=None) -> np.ndarray:
+    """Dois casos, um servidor, permanência total de 10 dias; conclusões."""
+    st = StageModel("Development", servers=1, km_times=[10.0], km_surv=[0.0], server_age_cap=cap, wip_limit=wip)
+    m = SimModel(stages=[st], arrival_rate=0.0, entry_probs={"Development": 1.0},
+                 routing={"Development": {DONE: 1.0}}, horizon=100.0,
+                 initial_cases=[("Development", stage_age, stage_age), ("Development", 0.0, 0.0)])
+    return np.sort(run_replica(m, 1).done_times)
+
+
+def test_aged_case_releases_server():
+    assert _aged(float("inf")) == pytest.approx([10.0, 20.0])   # ocupa até sair
+    assert _aged(2.0) == pytest.approx([10.0, 12.0])            # devolve o servidor aos 2 dias
+
+
+def test_initial_aged_case_does_not_take_server():
+    assert _aged(2.0, stage_age=4.0) == pytest.approx([6.0, 10.0])
+
+
+def test_aged_case_releases_wip_slot():
+    assert _aged(2.0, wip=1) == pytest.approx([10.0, 12.0])
+
+
+def test_parked_case_holds_server_until_age_cap():
+    st = lambda cap: StageModel("Development", servers=1, km_times=[10.0], km_surv=[0.5], server_age_cap=cap)
+    def run(cap, seed):
+        m = SimModel(stages=[st(cap)], arrival_rate=0.0, entry_probs={"Development": 1.0},
+                     routing={"Development": {DONE: 1.0}}, horizon=100.0,
+                     initial_cases=[("Development", 0.0, 0.0)] * 2)
+        return run_replica(m, seed)
+    # réplicas em que só um dos dois casos estaciona
+    one = [s for s in range(40) if run(float("inf"), s).parked == 1]
+    assert one
+    assert all(run(float("inf"), s).done_times == pytest.approx([10.0]) for s in one)
+    got = {round(float(run(2.0, s).done_times[0]), 6) for s in one}
+    assert got == {10.0, 12.0}      # 12: esperou o estacionado envelhecer
+    assert all(run(2.0, s).parked == 1 for s in one)
+
+
+def test_class_routing_changes_route_only_for_its_class():
+    base = _model()
+    base.class_probs = {"Direto": 0.5, "Comum": 0.5}
+    same = _model()
+    same.class_probs = dict(base.class_probs)
+    same.class_routing = {c: {k: dict(v) for k, v in base.routing.items()} for c in base.class_probs}
+    a, b = run_replica(base, seed=3), run_replica(same, seed=3)
+    assert np.array_equal(a.lead_times, b.lead_times)          # rotas iguais → resultado idêntico
+
+    direct = _model()
+    direct.class_probs = {"Direto": 1.0}
+    direct.initial_cases = []                                  # iniciais sem classe usam a rota comum
+    first = next(iter(direct.entry_probs))
+    direct.class_routing = {"Direto": {first: {DONE: 1.0}}}
+    r = run_replica(direct, seed=3)
+    assert set(r.transitions[first]) == {DONE}
+
+    other = _model()
+    other.class_probs = {"Comum": 1.0}
+    other.class_routing = {"Direto": {first: {DONE: 1.0}}}     # classe sem rota própria: a comum
+    ref = _model()
+    ref.class_probs = {"Comum": 1.0}
+    assert np.array_equal(run_replica(other, seed=3).lead_times, run_replica(ref, seed=3).lead_times)
+
+
+def test_calibrated_class_routing_is_optional_and_per_class():
+    from ezekiel.simulation.calibration import CalibrationSettings, at_state, build_model
+
+    rows, types = [], {}
+    for i in range(120):
+        item, t = f"i{i}", i * 0.5
+        bug = i % 2 == 0
+        types[item] = "Bug" if bug else "PBI"
+        rows += [(item, "Backlog", t), (item, "Development", t + 1)]
+        rows += [(item, "Deploy", t + 2)] if bug else [(item, "Code Review", t + 2), (item, "Deploy", t + 3)]
+    log = EventLog.from_transitions(pd.DataFrame(rows, columns=["item", "stage", "t"]))
+    log.cases["item_type"] = log.cases["item"].map(types)
+    off, d_off = build_model(log, 0.0, 60.0, CalibrationSettings())
+    on, d_on = build_model(log, 0.0, 60.0, CalibrationSettings(routing_by_class=True))
+    assert off.class_routing == {} and "class_routing" not in d_off
+    assert on.routing == off.routing
+    assert on.class_routing["Bug"]["Development"] == {DONE: 1.0}
+    assert on.class_routing["PBI"]["Development"] == {"Code Review": 1.0}
+    assert at_state(on, log, 60.0, 30.0).class_routing == on.class_routing
+    assert d_on["class_routing"] == on.class_routing

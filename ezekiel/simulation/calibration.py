@@ -12,7 +12,9 @@ Parâmetros estimados:
   * distribuição empírica de permanência por estágio (visitas encerradas
     na janela) — reamostrada pelo simulador;
   * capacidade de cada estágio finito = quantil (padrão P90) do nº de casos
-    simultâneos observado na janela;
+    simultâneos observado na janela, sem os que passaram do P95 das
+    permanências concluídas; na simulação, o caso que passa desse corte
+    também deixa de ocupar servidor (`release_aged`);
   * fator de escala do tempo de serviço por estágio finito, ajustado por
     simulação da própria janela de calibração para que a permanência média
     simulada reproduza a observada (o tempo empírico já contém a espera
@@ -37,7 +39,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ezekiel.data.eventlog import DONE, WORK_STAGES, EventLog
+from ezekiel.data.eventlog import DONE, EventLog, base_stage
 from ezekiel.simulation.engine import SimModel, Simulator, StageModel
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,11 @@ class CalibrationSettings:
     min_class_cases: int = 30
     max_classes: int = 4
     by_class: bool = False
+    # Roteamento (próximo estágio) por classe, onde a classe tem ao menos
+    # min_stage_visits saídas do estágio na janela; nos demais, a rota comum.
+    # Desligado por padrão: opção exploratória, a validar em período ainda
+    # não usado na calibração.
+    routing_by_class: bool = False
     # Multitarefa: "off" (κ = 0, padrão), "estimated" (κ estimado na janela
     # de calibração, usado só se a associação for positiva e significativa)
     # ou um valor fixo de κ.
@@ -73,6 +80,21 @@ class CalibrationSettings:
     shared_people: bool = False
     pool_min_jaccard: float = 0.10
     pool_max_share: float = 0.5
+    # Casos envelhecidos (acima do P95 das permanências concluídas) não ocupam
+    # servidor nem vaga: mesmo corte com que a capacidade é estimada. False
+    # reproduz as rodadas anteriores a 12/12/2026.
+    release_aged: bool = True
+    # Entregas conjuntas entre equipes (objetos JointDelivery do OCEL,
+    # scripts/convert_jira_ocel2_all.py): as partes de uma entrega chegam
+    # juntas, com as defasagens observadas, e a entrega só termina quando
+    # todas terminam (engine.py). Desligado = itens independentes.
+    joint_deliveries: bool = False
+    # Custo de atraso (banca de qualificação): peso de cada item pela sua
+    # prioridade no Jira, w = cod_base^(3 − nível), nível 1 (bloqueador) a 5
+    # (trivial); prioridade ausente/não avaliada = nível 3. Com base 2:
+    # 4, 2, 1, 0,5, 0,25. ATENÇÃO: base provisória — fixar com o orientador.
+    cost_of_delay: bool = False
+    cod_base: float = 2.0
 
 
 def km_from_durations(left: np.ndarray, obs: np.ndarray, event: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -276,6 +298,118 @@ def people_pools(log: EventLog, finite: list[str], a: float, b: float,
     return out, {f"{x}|{y}": j for (x, y), j in jac.items()}
 
 
+def joint_templates(log: EventLog, stages: list[str], a: float, b: float) -> dict:
+    """Entregas conjuntas iniciadas em [a, b): para cada uma, as partes
+    (estágio de entrada do primeiro caso de cada item, defasagem do início
+    em relação à primeira parte). Taxa = entregas iniciadas / dias. Os
+    primeiros casos de TODOS os itens com entrega saem das chegadas avulsas."""
+    out = {"templates": [], "rate": 0.0, "member_cases": set()}
+    if log.ocel is None:
+        return out
+    q = log.ocel.o2o
+    q = q[q["qualifier"] == "part of delivery"]
+    if q.empty:
+        return out
+    first = log.cases.sort_values("start", kind="mergesort").groupby("item").first()
+    m = q.rename(columns={"source_id": "item", "target_id": "delivery"}).join(first, on="item", how="inner")
+    out["member_cases"] = set(m["case"])
+    m = m[m["entry_stage"].isin(stages)]
+    sizes, lead_obs, spread = [], [], []
+    for _, g in m.groupby("delivery"):
+        if len(g) < 2:
+            continue
+        g0 = float(g["start"].min())
+        if not (a <= g0 < b):
+            continue
+        out["templates"].append(sorted((str(st), float(t - g0)) for st, t in zip(g["entry_stage"], g["start"])))
+        sizes.append(len(g))
+        if g["end"].notna().all():
+            lead_obs.append(float(g["end"].max() - g0))
+            spread.append(float(g["end"].max() - g["end"].min()))
+    out["rate"] = len(out["templates"]) / (b - a)
+    out.update({
+        "deliveries_started": len(out["templates"]), "parts_mean": float(np.mean(sizes)) if sizes else None,
+        "completed_obs": len(lead_obs),
+        "lead_p50_obs_completed": float(np.median(lead_obs)) if lead_obs else None,
+        "lead_p80_obs_completed": float(np.quantile(lead_obs, 0.8)) if lead_obs else None,
+        "completion_spread_p50_obs": float(np.median(spread)) if spread else None,
+        "note": "leads observados só das entregas já concluídas no fim do log (viés de censura)",
+    })
+    return out
+
+
+def initial_groups(log: EventLog, t: float, stage_models: list[StageModel]) -> tuple[list, dict]:
+    """Entregas conjuntas em andamento em t: entrega de cada caso inicial
+    (mesma ordem de `initial_cases`; None = avulso) e início de cada entrega
+    relativo a t. Só o PRIMEIRO caso de cada item é parte; partes já
+    concluídas contam como entregues e partes que ainda não começaram em t
+    ficam de fora (simplificação: a entrega termina com as partes abertas)."""
+    names = {s.name for s in stage_models}
+    st = log.state_at(t)
+    st = st[st["stage"].isin(names)]
+    if log.ocel is None:
+        return [None] * len(st), {}
+    q = log.ocel.o2o
+    q = q[q["qualifier"] == "part of delivery"]
+    if q.empty:
+        return [None] * len(st), {}
+    first = log.cases.sort_values("start", kind="mergesort").groupby("item").first()
+    m = q.rename(columns={"source_id": "item", "target_id": "delivery"}).join(first, on="item", how="inner")
+    by_case = dict(zip(m["case"], m["delivery"]))
+    g0 = m.groupby("delivery")["start"].min()
+    ids: dict[str, int] = {}
+    out = []
+    for c in st["case"]:
+        d = by_case.get(c)
+        if d is None:
+            out.append(None)
+            continue
+        out.append(ids.setdefault(d, len(ids)))
+    return out, {i: float(g0[d] - t) for d, i in ids.items()}
+
+
+# Nível de urgência (1 = mais urgente … 5 = menos) a partir do nome da
+# prioridade. A ordem das regras importa ("not important" antes de
+# "important", "highest" antes de "high").
+_PRIORITY_RULES: list[tuple[tuple[str, ...], int]] = [
+    (("not important", "lowest", "trivial", "optional"), 5),
+    (("somewhat important",), 4),
+    (("blocker", "highest", "urgent", "showstopper", "p0"), 1),
+    (("critical", "severe", "high"), 2),
+    (("major", "medium", "normal", "important"), 3),
+    (("minor", "low"), 4),
+]
+
+
+def priority_level(name) -> int:
+    """Nível 1–5 da prioridade do Jira (desconhecida/não avaliada = 3)."""
+    n = str(name or "").strip().lower()
+    if n.startswith("level ") and n[6:].strip().isdigit():
+        return min(max(int(n[6:]), 1), 5)
+    for keys, lvl in _PRIORITY_RULES:
+        if any(k in n for k in keys):
+            return lvl
+    return 3
+
+
+def cod_weights(log: EventLog, base: float) -> "pd.Series":
+    """Peso de custo de atraso de cada ITEM (índice = item)."""
+    import pandas as pd
+    if log.ocel is None:
+        return pd.Series(dtype=float)
+    pr = log.ocel.item_attribute("priority")
+    return pr.map(lambda x: float(base ** (3 - priority_level(x))))
+
+
+def initial_cod(log: EventLog, t: float, stage_models: list[StageModel], weights) -> list[float]:
+    """Peso de cada caso inicial, na mesma ordem de `initial_cases`."""
+    names = {s.name for s in stage_models}
+    st = log.state_at(t)
+    st = st[st["stage"].isin(names)]
+    item = st["case"].str.rsplit("#", n=1).str[0]
+    return item.map(weights).fillna(1.0).astype(float).tolist()
+
+
 def initial_classes(log: EventLog, t: float, stage_models: list[StageModel], classes: list[str]) -> list[str]:
     """Classe de cada caso inicial, na mesma ordem de `initial_cases`."""
     names = {s.name for s in stage_models}
@@ -299,13 +433,22 @@ def build_model(
     days = cal_end - cal_start
     vis = log.visits_ending_in(cal_start, cal_end)
     counts = vis["stage"].value_counts()
-    stages = [s for s in WORK_STAGES if counts.get(s, 0) >= settings.min_stage_visits]
+    stages = [s for s in log.work_stages if counts.get(s, 0) >= settings.min_stage_visits]
     if not stages:
         raise ValueError("Nenhum estágio com visitas suficientes na janela de calibração.")
 
     started = log.started_in(cal_start, cal_end)
     entry = started["entry_stage"][started["entry_stage"].isin(stages)].value_counts(normalize=True)
     arrival_rate = len(started) / days
+    joint = {"templates": [], "rate": 0.0}
+    if settings.joint_deliveries:
+        joint = joint_templates(log, stages, cal_start, cal_end)
+        if joint["templates"]:
+            # chegadas avulsas = casos iniciados que não são parte de entrega;
+            # as partes chegam pelo processo de entregas conjuntas
+            single = started[~started["case"].isin(joint["member_cases"])]
+            entry = single["entry_stage"][single["entry_stage"].isin(stages)].value_counts(normalize=True)
+            arrival_rate = len(single) / days
 
     routing: dict[str, dict[str, float]] = {}
     for s in stages:
@@ -321,13 +464,25 @@ def build_model(
         cp = case_cls.reindex(started["case"]).value_counts(normalize=True)
         class_probs = {str(k): float(v) for k, v in cp.items()}
 
+    class_routing: dict[str, dict[str, dict[str, float]]] = {}
+    if settings.routing_by_class and classes:
+        vis_cls = case_cls.reindex(vis["case"]).to_numpy()
+        for c in classes + ["Outros"]:
+            for s in stages:
+                nxt = vis.loc[(vis["stage"] == s).to_numpy() & (vis_cls == c), "next"]
+                if len(nxt) < settings.min_stage_visits:
+                    continue
+                nxt = nxt.where(nxt.isin(stages + [DONE]), DONE)
+                p = nxt.value_counts(normalize=True)
+                class_routing.setdefault(c, {})[s] = {k: float(v) for k, v in p.items()}
+
     stage_models: list[StageModel] = []
     diag_stages: dict[str, dict] = {}
     all_v = log.visits
     for s in stages:
         sv_end = vis[vis["stage"] == s]
         dur = (sv_end["exit"] - sv_end["enter"]).to_numpy()
-        unbounded = s in settings.unbounded_stages
+        unbounded = base_stage(s) in settings.unbounded_stages
         split = bool(
             log.profile.split_wait_service and not unbounded
             and (sv_end["service"] > 0).sum() >= settings.min_stage_visits
@@ -367,6 +522,7 @@ def build_model(
         st_model = StageModel(
             name=s, servers=servers, km_times=times.tolist(), km_surv=surv.tolist(),
             counts_as_wait=unbounded, split=split, queue_age_cap=queue_cap,
+            server_age_cap=active_cap if (settings.release_aged and servers) else math.inf,
             queue_km_times=q_times.tolist(), queue_km_surv=q_surv.tolist(), class_km=class_km,
         )
         mt = None
@@ -396,9 +552,20 @@ def build_model(
             "multitask_estimation": mt,
         }
 
+    cod_probs: dict[float, float] = {}
+    cod_diag = None
+    if settings.cost_of_delay:
+        wts = cod_weights(log, settings.cod_base)
+        arr = single if (settings.joint_deliveries and joint["templates"]) else started
+        w = arr["item"].map(wts).fillna(1.0)
+        cod_probs = {float(k): float(v) for k, v in w.value_counts(normalize=True).sort_index().items()}
+        raw = log.ocel.item_attribute("priority") if log.ocel is not None else None
+        cod_diag = {"base": settings.cod_base, "weight_probs": cod_probs,
+                    "levels_by_priority": ({str(k): priority_level(k) for k in raw.dropna().unique()}
+                                           if raw is not None else {})}
     sync, pools, jac = {}, {}, {}
     if settings.synchronization:
-        sync = sync_rules(log, stages, [s for s in stages if s not in settings.unbounded_stages],
+        sync = sync_rules(log, stages, [s for s in stages if base_stage(s) not in settings.unbounded_stages],
                           cal_start, cal_end, settings.min_sync_prob, settings.min_sync_visits)
     if settings.shared_people:
         finite_names = [m.name for m in stage_models if m.servers]
@@ -417,6 +584,12 @@ def build_model(
         classes=classes,
         days_per_week=log.days_per_week,
         sync=sync,
+        joint_templates=joint["templates"],
+        joint_rate=joint["rate"],
+        cod_probs=cod_probs,
+        cod_base=settings.cod_base,
+        downstream_stages=tuple(log.profile.downstream_stages),
+        class_routing=class_routing,
     )
 
     # ── Ajuste, simulando a própria janela de calibração ────────────────
@@ -437,6 +610,13 @@ def build_model(
             class_probs=class_probs,
             initial_classes=initial_classes(log, cal_start, model.stages, classes) if classes else [],
             days_per_week=log.days_per_week, sync=sync,
+            joint_templates=joint["templates"], joint_rate=joint["rate"],
+            cod_probs=cod_probs,
+            cod_base=settings.cod_base,
+            downstream_stages=model.downstream_stages,
+            class_routing=class_routing,
+            initial_cod=(initial_cod(log, cal_start, model.stages, cod_weights(log, settings.cod_base))
+                         if cod_probs else []),
         )
         obs_m = log.observed_metrics(cal_start, cal_end)
         obs_soj, obs_wait = obs_m["sojourn_mean"], obs_m["queue_wait_mean"]
@@ -494,7 +674,11 @@ def build_model(
         "synchronization_rules": {s: [list(r) for r in rr] for s, rr in sync.items()},
         "people_pools": {s: list(v) for s, v in pools.items()},
         "people_jaccard_by_stage_pair": jac,
+        "joint_deliveries": {k: v for k, v in joint.items() if k not in ("templates", "member_cases")},
+        "cost_of_delay": cod_diag,
     }
+    if settings.routing_by_class:
+        diag["class_routing"] = class_routing
     return model, diag
 
 
@@ -513,4 +697,14 @@ def at_state(model: SimModel, log: EventLog, t: float, horizon: float) -> SimMod
         classes=classes,
         days_per_week=model.days_per_week,
         sync=model.sync,
+        joint_templates=model.joint_templates,
+        joint_rate=model.joint_rate,
+        **(dict(zip(("initial_groups", "initial_group_t0"), initial_groups(log, t, model.stages)))
+           if model.joint_templates else {}),
+        cod_probs=model.cod_probs,
+        cod_base=model.cod_base,
+        downstream_stages=model.downstream_stages,
+        class_routing=model.class_routing,
+        initial_cod=(initial_cod(log, t, model.stages, cod_weights(log, model.cod_base))
+                     if model.cod_probs else []),
     )

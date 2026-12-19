@@ -1,0 +1,21 @@
+{
+  "name": "tawos",
+  "description": "Status próprios dos projetos do TAWOS (status → [estágio, é fila?]). Complementa COLUMN_TO_STAGE só para esta base; não altera as bases 1 e 2.",
+  "statuses": {
+    "Waiting for integration review": ["Code Review", true], "Waiting for peer review": ["Code Review", true],
+    "Peer review in progress": ["Code Review", false], "Integration review in progress": ["Code Review", false],
+    "Ready for review": ["Code Review", true], "Waiting for review": ["Code Review", true], "Ready for Review": ["Code Review", true],
+    "Development in progress": ["Development", false], "Problem during testing": ["Development", false],
+    "Waiting for testing": ["QA Testing", true], "Testing in progress": ["QA Testing", false], "Waiting for security testing": ["QA Testing", true],
+    "Tested": ["Staging", true],
+    "In  Review": ["Code Review", false], "In QE Test": ["QA Testing", false],
+    "To Test": ["QA Testing", true], "Code Review": ["Code Review", false], "Customer Validation": ["Staging", false],
+    "Complete": ["Deploy", false], "To Develop": ["Development", true], "Won't Fix": ["Deploy", false], "Icebox": ["Backlog", true], "Design": ["Backlog", true],
+    "Reviewed": ["Code Review", true], "Review Complete": ["Code Review", true], "Admin Review": ["Code Review", false], "Review": ["Code Review", false],
+    "Ready to Merge": ["Code Review", true], "Unplanned": ["Backlog", true], "Proposed": ["Backlog", true], "Proposed Task": ["Backlog", true], "QA Review": ["QA Testing", false],
+    "Ready for Work": ["Development", true], "Debugging": ["Development", false], "Deployed": ["Deploy", false],
+    "Debugging With Submitter": ["Backlog", true], "Waiting (Blocked)": ["Backlog", true], "Waiting for Reporter": ["Backlog", true],
+    "Scoping": ["Backlog", true], "Needs Scope": ["Backlog", true], "Needs Scope Approval": ["Backlog", true], "Needs Design": ["Backlog", true],
+    "Designing": ["Backlog", true], "Needs Design Approval": ["Backlog", true], "Needs Mockup": ["Backlog", true], "Request Submitted": ["Backlog", true]
+  }
+}

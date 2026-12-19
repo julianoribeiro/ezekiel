@@ -30,6 +30,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ezekiel.data.eventlog import base_stage, team_of
 from ezekiel.simulation.engine import SimModel
 
 DECISIONS = ("wip_limit", "priority", "capacity")
@@ -55,6 +56,9 @@ class AgentSpec:
     evidence: str = ""   # origem: explícita (dados) | especialista | premissa
     # interfaces declaradas por especialistas: ({"with": agente, "mechanism": "..."}, ...)
     declared_interfaces: tuple = ()
+    # estágios sem capacidade (Backlog) cuja ORDEM DE PUXADA o agente decide:
+    # a política de prioridade do agente vale também para a puxada
+    pull_stages: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         bad = set(self.decisions) - set(DECISIONS)
@@ -68,6 +72,10 @@ class Organization:
     description: str
     agents: list[AgentSpec]
     environment_notes: dict[str, str] = field(default_factory=dict)  # estágio → por que não é agente
+    # "team": agentes gerados no bind, um por equipe da base multiequipe
+    # (estágios "EQUIPE · estágio"); `agents` vira o molde (1 elemento).
+    agents_from: str | None = None
+    pull_backlog: bool = False   # agentes por equipe decidem a puxada do Backlog da equipe
 
     def __post_init__(self) -> None:
         seen: dict[str, str] = {}
@@ -86,8 +94,10 @@ class Organization:
             decisions=tuple(a.get("decisions", ("wip_limit", "priority"))),
             resources=tuple(a.get("resources", ())), evidence=a.get("evidence", ""),
             declared_interfaces=tuple(a.get("interfaces", ())),
+            pull_stages=tuple(a.get("pull_stages", ())),
         ) for a in d["agents"]]
-        return cls(d["name"], d.get("description", ""), agents, d.get("environment", {}))
+        return cls(d["name"], d.get("description", ""), agents, d.get("environment", {}), d.get("agents_from"),
+                   bool(d.get("pull_backlog", False)))
 
     @classmethod
     def load(cls, name_or_path: str) -> "Organization":
@@ -104,10 +114,33 @@ class Organization:
         return BoundOrganization(self, model)
 
 
+def _team_organization(org: Organization, model: SimModel) -> Organization:
+    """Um agente por equipe: estágios da equipe que não são ambiente."""
+    tpl = org.agents[0] if org.agents else None
+    teams: dict[str, list[str]] = {}
+    for s in model.stage_names:
+        t = team_of(s)
+        if t is not None and base_stage(s) not in org.environment_notes:
+            teams.setdefault(t, []).append(s)
+    agents = [AgentSpec(
+        name=t, stages=tuple(st),
+        responsibility=(tpl.responsibility if tpl else "").replace("{team}", t),
+        local_information=tpl.local_information if tpl else (),
+        decisions=tpl.decisions if tpl else ("wip_limit", "priority"),
+        resources=tuple(r.replace("{team}", t) for r in (tpl.resources if tpl else ())),
+        evidence=(tpl.evidence if tpl else "").replace("{team}", t),
+        pull_stages=tuple(x for x in model.stage_names if team_of(x) == t and base_stage(x) == "Backlog")
+        if org.pull_backlog else (),
+    ) for t, st in teams.items()]
+    return Organization(org.name, org.description, agents, org.environment_notes, None, org.pull_backlog)
+
+
 class BoundOrganization:
     """Organização associada a um modelo calibrado (estágios presentes, capacidades)."""
 
     def __init__(self, org: Organization, model: SimModel) -> None:
+        if org.agents_from == "team":
+            org = _team_organization(org, model)
         self.org = org
         self.model = model
         order = {s: i for i, s in enumerate(model.stage_names)}
@@ -127,14 +160,22 @@ class BoundOrganization:
         self.specs = {a.name: a for a in org.agents}
         # agentes em ordem de fluxo (primeiro estágio controlado)
         self.agents: list[str] = sorted(self.controlled, key=lambda a: order[self.controlled[a][0]])
-        owned = {s for st in self.controlled.values() for s in st}
+        present = set(model.stage_names)
+        self.pull: dict[str, tuple[str, ...]] = {
+            a: tuple(x for x in self.specs_pull(org, a) if x in present and not model.stage(x).servers)
+            for a in self.controlled}
+        owned = {s for st in self.controlled.values() for s in st} | {x for v in self.pull.values() for x in v}
         self.environment: dict[str, str] = {}
         for s in model.stage_names:
             if s in owned:
                 continue
-            self.environment[s] = org.environment_notes.get(
-                s, "sem unidade decisória com controle sobre o estágio no modelo organizacional")
+            self.environment[s] = org.environment_notes.get(s) or org.environment_notes.get(
+                base_stage(s), "sem unidade decisória com controle sobre o estágio no modelo organizacional")
         self.owner = {s: a for a, st in self.controlled.items() for s in st}
+
+    @staticmethod
+    def specs_pull(org: Organization, agent: str) -> tuple[str, ...]:
+        return next((a.pull_stages for a in org.agents if a.name == agent), ())
 
     # ── variáveis e domínios ─────────────────────────────────────────────
     def baseline_value(self, agent: str) -> Value:
@@ -174,6 +215,8 @@ class BoundOrganization:
             for s in stages:
                 wip = None if factor is None else max(servers[s], int(round(servers[s] * factor)))
                 out[s] = (wip, policy, servers[s])
+            for s in self.pull.get(agent, ()):
+                out[s] = (None, policy, None)       # ordem de puxada do backlog
         return out
 
     @staticmethod
@@ -262,6 +305,7 @@ class BoundOrganization:
                 "responsibility": sp.responsibility,
                 "local_information": list(sp.local_information),
                 "decisions": [d for d in sp.decisions if d != "capacity" or self._has_capacity(a)],
+                "pull_stages": list(self.pull.get(a, ())),
                 "resources": list(sp.resources) or [f"capacidade de {s}: {self.model.stage(s).servers}"
                                                     for s in self.controlled[a]],
                 "interfaces": sorted(inter[a]),

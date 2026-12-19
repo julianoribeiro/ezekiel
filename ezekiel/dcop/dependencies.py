@@ -156,6 +156,20 @@ def _queues(log: EventLog, org: BoundOrganization, a: str, b: str, t0: float, t1
     return {"corr": best, "lag_weeks": lag_best}
 
 
+def _joint(log: EventLog, org: BoundOrganization, a: str, b: str, t0: float, t1: float) -> dict:
+    """Entregas conjuntas (OCEL, qualificador "part of delivery") com partes
+    nos estágios dos dois agentes, ativas na janela."""
+    if log.ocel is None:
+        return {"deliveries": 0, "available": False}
+    q = log.ocel.o2o
+    q = q[q["qualifier"] == "part of delivery"]
+    if q.empty:
+        return {"deliveries": 0, "available": False}
+    da = set(q.loc[q["source_id"].isin(set(_intervals(log, org.controlled[a], t0, t1)["item"])), "target_id"])
+    db = set(q.loc[q["source_id"].isin(set(_intervals(log, org.controlled[b], t0, t1)["item"])), "target_id"])
+    return {"deliveries": len(da & db), "available": True}
+
+
 def _domain(org: BoundOrganization, a: str, b: str) -> str | None:
     for x, y in ((a, b), (b, a)):
         for it in org.specs[x].declared_interfaces:
@@ -177,6 +191,7 @@ def candidate_dependencies(log: EventLog, org: BoundOrganization, t0: float, t1:
                 "shared_resource": _resource(log, org, a, b, t0, t1),
                 "queue_correlation": _queues(log, org, a, b, t0, t1, s.max_lag_weeks),
                 "domain": _domain(org, a, b),
+                "joint_delivery": _joint(log, org, a, b, t0, t1),
             }
             passed = []
             if ev["flow"]["max_share"] >= s.min_flow_share:
@@ -191,6 +206,8 @@ def candidate_dependencies(log: EventLog, org: BoundOrganization, t0: float, t1:
                 passed.append("correlação de filas")
             if ev["domain"]:
                 passed.append("domínio")
+            if ev["joint_delivery"]["deliveries"] >= s.min_sync_pairs:
+                passed.append("entrega conjunta")
             rows.append({"agents": [a, b], "evidence": ev, "sources_passed": passed,
                          "candidate": bool(passed)})
     return rows

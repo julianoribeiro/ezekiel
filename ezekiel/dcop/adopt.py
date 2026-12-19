@@ -25,7 +25,39 @@ import time
 import tracemalloc
 from dataclasses import dataclass, field
 
+import logging
+
 from ezekiel.dcop.instance import DCOPInstance, PseudoTree, Value, build_pseudo_tree
+
+logger = logging.getLogger(__name__)
+# Limite padrão de ciclos (quando a chamada não informa). 0 = sem limite
+# (roda até convergir); ajustável por scripts/run_hypotheses.py --adopt-max-cycles.
+MAX_CYCLES = 100_000
+PROGRESS_EVERY = 100_000
+# Normalização das tabelas: subtrai o mínimo de cada tabela de custo (unária e
+# binária) antes de resolver. A soma das constantes não depende da atribuição,
+# logo o argmin é o mesmo; mas o ADOPT parte de limite inferior 0 (h = 0) e,
+# sem isso, precisa "provar" o piso constante da função (ex.: 3,0 por aresta),
+# reconstruindo-o a cada troca de contexto. O custo reportado é o da instância
+# original. Equivale à heurística de pré-processamento mais simples de Ali,
+# Koenig e Tambe (2005).
+NORMALIZE = True
+
+
+def normalized(inst: DCOPInstance) -> tuple[DCOPInstance, float]:
+    """Cópia da instância com o mínimo de cada tabela subtraído, e a constante removida."""
+    off = 0.0
+    unary = {}
+    for a, t in inst.unary.items():
+        m = min(t.values()) if t else 0.0
+        unary[a] = {v: c - m for v, c in t.items()}
+        off += m
+    binary = {}
+    for e, t in inst.binary.items():
+        m = min(t.values()) if t else 0.0
+        binary[e] = {k: c - m for k, c in t.items()}
+        off += m
+    return DCOPInstance(list(inst.agents), inst.domains, unary, binary), off      # registra no log os limites da raiz a cada N ciclos
 
 INF = math.inf
 _TOL = 1e-9
@@ -227,26 +259,37 @@ class AdoptResult:
     messages: int
     message_volume: int
     messages_by_type: dict[str, int] = field(default_factory=dict)
+    normalization_offset: float = 0.0
     wall_time_s: float = 0.0
     peak_memory_kb: float = 0.0
     root: str | None = None
     tree_depth: int = 0
+    # Limites da raiz no fim (custo da instância original): LB é limite
+    # inferior válido do ótimo; com convergência, LB = UB = ótimo.
+    root_lb: float = float("nan")
+    root_ub: float = float("nan")
 
     def summary(self) -> dict:
         return {
             "assignment": {k: list(v) if isinstance(v, tuple) else v for k, v in self.assignment.items()},
             "cost": self.cost, "converged": self.converged, "cycles": self.cycles,
             "messages": self.messages, "message_volume": self.message_volume,
-            "messages_by_type": self.messages_by_type, "wall_time_s": self.wall_time_s,
+            "messages_by_type": self.messages_by_type,
+            "normalization_offset": self.normalization_offset, "wall_time_s": self.wall_time_s,
             "peak_memory_kb": self.peak_memory_kb, "root": self.root, "tree_depth": self.tree_depth,
+            "root_lb": self.root_lb, "root_ub": self.root_ub,
         }
 
 
 def solve_adopt(
-    inst: DCOPInstance, root: str | None = None, max_cycles: int = 100_000,
-    track_memory: bool = True, time_limit_s: float | None = None,
+    inst: DCOPInstance, root: str | None = None, max_cycles: int | None = None,
+    track_memory: bool = True, time_limit_s: float | None = None, normalize: bool | None = None,
 ) -> AdoptResult:
     root = root or inst.agents[0]
+    original = inst
+    off = 0.0
+    if NORMALIZE if normalize is None else normalize:
+        inst, off = normalized(inst)
     pt = build_pseudo_tree(inst, root)
     if track_memory:
         tracemalloc.start()
@@ -259,9 +302,17 @@ def solve_adopt(
         ag.maintain_threshold()
         ag.backtrack()
 
+    if max_cycles is None:
+        max_cycles = MAX_CYCLES
+    if not max_cycles:
+        max_cycles = math.inf
     cycles = 0
     while cycles < max_cycles and not all(a.terminated for a in agents.values()):
         cycles += 1
+        if cycles % PROGRESS_EVERY == 0:
+            r = agents[root]
+            logger.warning(f"ADOPT: {cycles} ciclos, {n_msgs} mensagens, raiz LB={r.LB() + off:.4f} UB={r.UB() + off:.4f}, "
+                           f"{time.perf_counter() - t0:.0f}s")
         pending = []
         for ag in agents.values():
             pending.extend(ag.out)
@@ -287,8 +338,9 @@ def solve_adopt(
         tracemalloc.stop()
     assignment = {a: ag.di for a, ag in agents.items()}
     return AdoptResult(
-        assignment=assignment, cost=inst.cost(assignment),
+        assignment=assignment, cost=original.cost(assignment), normalization_offset=off,
         converged=all(a.terminated for a in agents.values()),
         cycles=cycles, messages=n_msgs, message_volume=vol, messages_by_type=by_type,
         wall_time_s=wall, peak_memory_kb=peak, root=root, tree_depth=pt.depth(),
+        root_lb=float(agents[root].LB() + off), root_ub=float(agents[root].UB() + off),
     )

@@ -161,6 +161,56 @@ COLUMN_TO_STAGE: dict[str, str] = {
     "Invalid":                  "Deploy",
     "Duplicate":                "Deploy",
     "Expected Behavior":        "Deploy",
+
+    # ── Apache Jira Issue Tracking Dataset (Diamantopoulos et al., 2024) ──
+    # Status dos workflows próprios de projetos da Apache (Cassandra, Mesos,
+    # Drill, Qpid, INFRA, Sling etc.). Mesma lógica de agrupamento.
+    "Accepted":                 "Backlog",      # triado e aceito, ainda não iniciado (como "Confirmed")
+    "Triage Needed":            "Backlog",      # como "Needs Triage"
+    "Waiting for user":         "Backlog",      # como "Waiting for Response"
+    "Awaiting Feedback":        "Backlog",      # como "Waiting for Feedback"
+    "On Hold":                  "Backlog",      # como "Monitor / On Hold"
+    "on hold":                  "Backlog",
+    "Under Discussion":         "Backlog",
+    "Idea":                     "Backlog",
+
+    "Waiting for Infra":        "Development",  # INFRA: fila da equipe que executa (como "Ready For Dev")
+    "Started":                  "Development",
+    "In Implementation":        "Development",
+    "Continued":                "Development",  # trabalho retomado
+    "Requires Porting":         "Development",
+    "Changes Suggested":        "Development",  # revisão devolveu ao autor: retrabalho
+    "Change Requested":         "Development",
+    "Documentation Required":   "Development",  # Sling: contribuição precisa de mais trabalho
+    "Documentation/Testcases Required": "Development",
+    "Testcases Required":       "Development",
+
+    "Reviewable":               "Code Review",  # Mesos/Drill: aguardando revisão
+    "Ready To Review":          "Code Review",
+    "For Review":               "Code Review",
+    "For Review - 2":           "Code Review",
+    "Review In Progress":       "Code Review",
+    "UnderReview":              "Code Review",
+    "Needs Committer":          "Code Review",  # Cassandra: revisado, falta committer
+    "Patch Reviewed":           "Code Review",
+    # Cassandra: aprovado na revisão, aguardando o commit de um committer
+    # (mantenedor). Fica em Code Review porque o trabalho do mantenedor não
+    # terminou. Obs.: "Ready For Merge" (acima) vai para Deploy; não foi
+    # alterado para não mudar os resultados da base anterior.
+    "Ready to Commit":          "Code Review",
+
+    "Testing":                  "QA Testing",
+    "In Tests":                 "QA Testing",
+    "Requires Testing":         "QA Testing",
+
+    "Pending Closed":           "Deploy",       # como "Inactive - Pending Closure"
+    "Fixed":                    "Deploy",       # status terminal antigo (só como origem)
+    "FixedInBranch":            "Deploy",
+    "Ported":                   "Deploy",
+    "WontFix":                  "Deploy",       # como "Will Not Implement"
+    "Not Applicable":           "Deploy",
+    "Abandoned":                "Deploy",
+    # "Unkown" (1 ocorrência, só como origem) fica sem mapeamento de propósito.
 }
 
 # Status que representam FILA (o item está pronto e aguardando a próxima
@@ -252,6 +302,26 @@ WAITING_COLUMNS: frozenset[str] = frozenset({
     "Awaiting Deployment",
     "Inactive - Pending Closure",
     "Awaiting Release",
+
+    # Apache Jira Issue Tracking Dataset — filas (ver COLUMN_TO_STAGE).
+    "Accepted",
+    "Triage Needed",
+    "Waiting for user",
+    "Awaiting Feedback",
+    "On Hold",
+    "on hold",
+    "Under Discussion",
+    "Idea",
+    "Waiting for Infra",
+    "Reviewable",
+    "Ready To Review",
+    "For Review",
+    "For Review - 2",
+    "Needs Committer",
+    "Patch Reviewed",
+    "Ready to Commit",
+    "Requires Testing",
+    "Pending Closed",
 })
 
 
