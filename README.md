@@ -103,4 +103,4 @@ Os agentes são **unidades organizacionais**, não estágios do fluxo. No Jira p
 ## Licença
 
 - **Dados:** os dados e os logs derivados seguem a CC BY 4.0 do conjunto original, com atribuição aos autores acima.
-- **Código:** a licença ainda não foi definida.
+- **Código:** licença MIT (ver [LICENSE](LICENSE)).
