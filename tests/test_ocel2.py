@@ -46,6 +46,26 @@ def test_jira_multiobject_conversion(monkeypatch):
     assert len(el.cases) == 2
 
 
+def test_numbered_link_types_keep_direction(monkeypatch):
+    """Sakai: tipos numerados ("5 - Depend", "6 - Blocks") entram nas
+    categorias canônicas; "5 - Depend" declara "depends on" como inward."""
+    import build_jira_ocel2 as b
+    monkeypatch.setattr(b, "_field_ids", lambda repo: ([], []))
+    dep = {"type": {"name": "5 - Depend", "inward": "depends on", "outward": "is depended on by"},
+           "inwardIssue": {"key": "P-2"}}                       # P-1 depends on P-2
+    blk = {"type": {"name": "6 - Blocks", "inward": "is blocked by", "outward": "blocks"},
+           "outwardIssue": {"key": "P-1"}}                      # P-3 blocks P-1
+    done = [("2020-01-09T00:00:00.000+0000", "Open", "Resolved")]
+    issues = [_issue(1, "P-1", done, [dep]), _issue(2, "P-2", done), _issue(3, "P-3", done, [blk])]
+    log = ObjectCentricLog.from_json(*b.build(issues, "Sakai"))
+    o2o = set(zip(log.o2o["source_id"], log.o2o["qualifier"], log.o2o["target_id"]))
+    assert ("jira-wi-101", "depends on", "jira-wi-102") in o2o
+    assert ("jira-wi-103", "blocks", "jira-wi-101") in o2o
+    assert synchronization_indicators(log, {"Resolved"})["items_with_blocking_link"] == 1
+    assert b._link_qualifiers({"name": "5 - Depend", "inward": "depends on", "outward": "is depended on by"},
+                              b._link_category()) == ("is dependency of", "depends on")
+
+
 def test_validation_flags_problems():
     d = {"objectTypes": [{"name": "WorkItem", "attributes": []}], "eventTypes": [],
          "objects": [{"id": "a", "type": "WorkItem", "attributes": [],

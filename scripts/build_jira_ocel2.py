@@ -79,6 +79,33 @@ def _link_category() -> dict[str, str]:
     return m.get("link types", {})
 
 
+_NUMBERED_RE = re.compile(r"^\s*\d+\s*-\s*")
+
+
+def _link_qualifiers(t: dict, category: dict[str, str]) -> tuple[str, str]:
+    """(qualificador do lado outward, do lado inward) de um tipo de vínculo.
+
+    * Nomes numerados (Sakai: "5 - Depend", "6 - Blocks") não estão no
+      mapeamento de Montgomery et al.; sem o prefixo numérico, entram na
+      categoria correspondente.
+    * CANONICAL supõe o sentido usual do Jira (outward = "depends on",
+      "blocks"...). Quando o próprio tipo declara o rótulo canônico de saída
+      como inward (Sakai: "5 - Depend" tem inward = "depends on"), o sentido
+      é invertido para não trocar quem depende de quem.
+    """
+    name = t.get("name", "")
+    cat = category.get(name)
+    if cat is None:
+        bare = _NUMBERED_RE.sub("", name)
+        cat = category.get(bare, bare if bare != name else (name or "Relate"))
+    if cat not in CANONICAL:
+        return f"related: {cat}", f"related: {cat}"
+    out, inn = CANONICAL[cat]
+    if (t.get("inward") or "").strip().lower() == out and (t.get("outward") or "").strip().lower() != out:
+        out, inn = inn, out
+    return out, inn
+
+
 def _parse_sprint(v) -> dict | None:
     if isinstance(v, dict):
         return {"id": str(v.get("id")), "name": v.get("name"), "state": v.get("state"),
@@ -175,8 +202,7 @@ def build(issues: list[dict], repo: str) -> tuple[dict, dict]:
 
         for link in f.get("issuelinks") or []:
             t = link.get("type") or {}
-            cat = category.get(t.get("name", ""), t.get("name", "Relate"))
-            out, inn = CANONICAL.get(cat, (f"related: {cat}", f"related: {cat}"))
+            out, inn = _link_qualifiers(t, category)
             if "outwardIssue" in link:
                 other, q = link["outwardIssue"].get("key"), out
             elif "inwardIssue" in link:
