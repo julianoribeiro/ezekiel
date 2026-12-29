@@ -214,9 +214,12 @@ def main() -> None:
         s.calibration.joint_deliveries = True
         s.costs.joint_weight = args.joint
         s.costs.joint_metric = args.joint_metric
+        # política 'delivery' no domínio com as entregas conjuntas (como diz a
+        # ajuda de --joint). Até 28/12/2026 ela entrava com --demand-scale, e
+        # as rodadas de demanda 1,0 sem esse argumento saíram sem ela.
+        s.costs.policies = tuple(s.costs.policies) + ("delivery",)
     if args.demand_scale is not None:
         s.demand_scale = args.demand_scale
-        s.costs.policies = tuple(s.costs.policies) + ("delivery",)
     if args.by_class:
         s.calibration.by_class = True
     if args.routing_by_class:

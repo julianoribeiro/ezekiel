@@ -197,9 +197,34 @@ class CostModel:
         return out
 
 
-def _summ(results) -> dict:
+P80_KEYS = ("lt_p80", "lt_p80_km")
+
+
+def _summ(results, p80_ref: dict | None = None) -> dict:
+    """Médias das métricas de uma configuração sobre as réplicas.
+
+    Réplica sem P80 (nenhuma conclusão, ou curva de Kaplan–Meier que não
+    chega a 0,2) recebe um valor pessimista em vez de sair da média — antes
+    (até 28/12/2026) ela era ignorada, o que favorecia opções que não
+    concluem: 2 × P80 de referência (`p80_ref`, o da política atual; sem ele,
+    a média das réplicas com P80 desta configuração), e no mínimo o maior P80
+    observado na configuração. Sem nenhuma réplica com P80 e sem referência,
+    o valor fica indefinido (NaN). `<chave>_missing` conta as réplicas imputadas."""
     ms = [r.metrics() for r in results]
-    out = {k: float(np.nanmean([m[k] for m in ms])) for k in ("wt_mean", "lt_p80", "th_week", "lt_p80_km")}
+    out = {k: float(np.nanmean([m[k] for m in ms])) for k in ("wt_mean", "th_week")}
+    for k in P80_KEYS:
+        v = np.array([m[k] for m in ms], float)
+        nan = np.isnan(v)
+        out[f"{k}_missing"] = int(nan.sum())
+        if nan.any():
+            ref = (p80_ref or {}).get(k, float("nan"))
+            if not np.isfinite(ref) and not nan.all():
+                ref = float(v[~nan].mean())
+            fill = 2.0 * ref
+            if not nan.all():
+                fill = max(fill, float(v[~nan].max()))
+            v = np.where(nan, fill, v)
+        out[k] = float(v.mean())
     jv = [m["joint_p80"] for m in ms if np.isfinite(m.get("joint_p80", np.nan))]
     out["joint_p80"] = float(np.mean(jv)) if jv else float("nan")
     jc = [m["joint_completions"] for m in ms if "joint_completions" in m]
@@ -284,7 +309,10 @@ def estimate_costs(org: BoundOrganization, constraint: str, sim: Simulator, s: C
     keys = list(uniq)
     logger.info(f"Estimando custos: {len(keys)} configurações × {len(seeds)} réplicas")
     results = sim.run_many([model.with_assignment(org.expand(uniq[k])) for k in keys], seeds)
-    by_key = {k: _summ(r) for k, r in zip(keys, results)}
+    res_by_key = dict(zip(keys, results))
+    base_summ = _summ(res_by_key[key_of(base_assign)])
+    p80_ref = {k: base_summ[k] for k in P80_KEYS}
+    by_key = {k: (base_summ if k == key_of(base_assign) else _summ(r, p80_ref)) for k, r in res_by_key.items()}
 
     cm = CostModel(org, constraint, domains, deps, baseline=by_key[key_of(base_assign)],
                    sims_run=len(keys) * len(seeds))
